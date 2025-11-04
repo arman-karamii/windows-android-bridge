@@ -16,38 +16,40 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
-import io.ktor.serialization.jackson.*
-import io.ktor.server.application.*
-import io.ktor.server.cio.*
-import io.ktor.server.engine.*
-import io.ktor.server.plugins.contentnegotiation.*
-import io.ktor.server.plugins.callloging.*
-import io.ktor.server.request.*
-import io.ktor.server.response.*
-import io.ktor.server.routing.*
-import io.ktor.server.websocket.*
+import io.ktor.client.*
+import io.ktor.client.engine.okhttp.*
+import io.ktor.client.plugins.websocket.*
+import io.ktor.http.*
 import io.ktor.websocket.*
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
-import java.time.Duration
-
-data class SaleReq(val amount: Int, val timeout: Long = 120000L)
-data class SaleRes(
-    val status: String,
-    val authCode: String,
-    val rrn: String
-)
+import org.json.JSONObject
+import kotlinx.coroutines.flow.*
 
 class MainActivity : ComponentActivity() {
 
-    private var server: ApplicationEngine? = null
+    private var webSocketSession: DefaultClientWebSocketSession? = null
+    private var heartbeatJob: Job? = null
     private val logMessages = mutableStateListOf<String>()
+    private var connectionStatus by mutableStateOf("Disconnected")
+    private var channelId: String? = null
     
     // Single payment synchronization mechanism
     private var currentPaymentDeferred: CompletableDeferred<TransactionResult>? = null
+    private var currentPaymentRequest: PaymentRequest? = null
+    
+    // WebSocket client
+    private val client = HttpClient(OkHttp) {
+        install(WebSockets)
+    }
+    
+    data class PaymentRequest(
+        val channelId: String,
+        val serverRequestId: String,
+        val amount: Int,
+        val timeoutMs: Long
+    )
     
     /**
      * Activity result launcher for handling payment results from BehPardakht app
@@ -60,6 +62,14 @@ class MainActivity : ComponentActivity() {
             } else {
                 addLog("Payment cancelled or failed")
                 showToast("Payment cancelled")
+                // Send DECLINED response if payment was cancelled
+                currentPaymentRequest?.let { req ->
+                    lifecycleScope.launch {
+                        sendPaymentResponse(req, "DECLINED", null, null, null)
+                    }
+                }
+                currentPaymentRequest = null
+                currentPaymentDeferred = null
             }
         }
 
@@ -68,6 +78,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val context = LocalContext.current
+            val status = connectionStatus
             
             Column(
                 modifier = Modifier
@@ -76,18 +87,39 @@ class MainActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Text(
-                    text = "P10 Payment Server",
+                    text = "P10 POS Client",
                     style = MaterialTheme.typography.headlineMedium
                 )
                 
-                Text(
-                    text = "Server running on: http://0.0.0.0:8080",
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Status: $status",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = when (status) {
+                            "Connected" -> MaterialTheme.colorScheme.primary
+                            "Disconnected" -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                    
+                    Button(onClick = {
+                        if (status == "Connected") {
+                            disconnectWebSocket()
+                        } else {
+                            connectWebSocket()
+                        }
+                    }) {
+                        Text(if (status == "Connected") "Disconnect" else "Connect")
+                    }
+                }
 
+                // Manual payment test button (optional)
                 Button(onClick = {
-                    // Trigger BehPardakht payment
-                    val payableAmount = "25000" // 1000.00 in Rials (example amount)
+                    val payableAmount = "25000"
                     callBehPardakhtPay(
                         payableAmount = payableAmount,
                         context = context,
@@ -99,9 +131,8 @@ class MainActivity : ComponentActivity() {
                         addLog("Payment completed")
                     }
                 }) {
-                    Text("doPayment")
+                    Text("Test Payment (Manual)")
                 }
-                
                 
                 Text(
                     text = "Log Messages:",
@@ -128,143 +159,293 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Connect on app start
         lifecycleScope.launch {
-            startServer()
+            connectWebSocket()
         }
     }
     
     private fun addLog(message: String) {
-        logMessages.add(0, "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} - $message")
-        if (logMessages.size > 50) {
-            logMessages.removeAt(logMessages.size - 1)
+        runOnUiThread {
+            logMessages.add(0, "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} - $message")
+            if (logMessages.size > 50) {
+                logMessages.removeAt(logMessages.size - 1)
+            }
         }
     }
     
     private fun showToast(message: String) {
         runOnUiThread {
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+    
+    private fun updateConnectionStatus(status: String) {
+        runOnUiThread {
+            connectionStatus = status
         }
     }
 
-    private suspend fun startServer() = withContext(Dispatchers.IO) {
-        // Listen on all interfaces, port 8080
-        server = embeddedServer(CIO, host = "0.0.0.0", port = 8080) {
-            install(ContentNegotiation) { jackson() }
-            install(CallLogging)
-            
-            install(WebSockets) {
-                pingPeriod = Duration.ofSeconds(15)
-                timeout = Duration.ofSeconds(30)
-            }
-
-            routing {
-                get("/health") {
-                    addLog("Health check requested")
-                    call.respond(mapOf("ok" to true))
-                }
-                post("/pay/sale") {
-                    val req = call.receive<SaleReq>()
-                    addLog("Payment request received from PC: Amount ${req.amount} Rials")
-                    showToast("Payment request from PC: ${req.amount} Rials")
-                    
-                    // Check if payment is already in progress
-                    if (currentPaymentDeferred != null) {
-                        addLog("Payment already in progress, rejecting new request")
-                        call.respond(SaleRes(
-                            status = "REJECTED",
-                            authCode = "",
-                            rrn = ""
-                        ))
-                        return@post
+    private fun connectWebSocket() {
+        lifecycleScope.launch {
+            try {
+                addLog("Connecting to WebSocket: ${Constants.WEBSOCKET_URL}")
+                updateConnectionStatus("Connecting...")
+                
+                client.webSocket(
+                    urlString = Constants.WEBSOCKET_URL,
+                    request = {
+                        headers.append("Sec-WebSocket-Protocol", "Bearer ${Constants.JWT_TOKEN}")
                     }
-                    
-                    // Amount is already in Rials, convert to string for BehPardakht
-                    val payableAmount = req.amount.toString()
-                    
-                    // Create deferred for this payment
-                    val deferred = CompletableDeferred<TransactionResult>()
-                    currentPaymentDeferred = deferred
-                    
-                    try {
-                        // Trigger BehPardakht payment
-                        callBehPardakhtPay(
-                            payableAmount = payableAmount,
-                            context = this@MainActivity,
-                            onStartPay = {
-                                addLog("Starting BehPardakht payment for amount: $payableAmount")
-                                showToast("Starting payment...")
-                            }
-                        ) {
-                            addLog("Payment completed")
-                        }
-                        
-                        // Wait for payment result with timeout
-                        val transactionResult = withTimeoutOrNull(req.timeout) {
-                            deferred.await()
-                        }
-                        
-                        val response = if (transactionResult != null) {
-                            if (transactionResult.isSuccessTransaction()) {
-                                addLog("Payment SUCCESS: Amount=${transactionResult.amount}, Auth=${transactionResult.responseCode}, RRN=${transactionResult.referenceNo}")
-                                SaleRes(
-                                    status = "APPROVED",
-                                    authCode = transactionResult.responseCode ?: "",
-                                    rrn = transactionResult.referenceNo ?: ""
-                                )
-                            } else {
-                                addLog("Payment FAILED: Code=${transactionResult.responseCode}, Reason=${transactionResult.settleFailReason}")
-                                SaleRes(
-                                    status = "DECLINED",
-                                    authCode = transactionResult.responseCode ?: "",
-                                    rrn = transactionResult.referenceNo ?: ""
-                                )
-                            }
-                        } else {
-                            addLog("Payment timeout after ${req.timeout}ms")
-                            SaleRes(
-                                status = "TIMEOUT",
-                                authCode = "",
-                                rrn = ""
-                            )
-                        }
-                        
-                        addLog("Payment response: ${response.status} - Auth: ${response.authCode}")
-                        showToast("Payment ${response.status.lowercase()}: ${response.authCode}")
-                        
-                        call.respond(response)
-                        
-                    } finally {
-                        // Clean up
-                        currentPaymentDeferred = null
-                    }
-                }
-                webSocket("/ws") {
-                    addLog("WebSocket connection established")
+                ) {
+                    webSocketSession = this
+                    addLog("WebSocket connected")
+                    updateConnectionStatus("Connected")
                     showToast("WebSocket connected")
                     
-                    // On connect, send hello
-                    send("""{"type":"HELLO"}""")
+                    // Start heartbeat
+                    startHeartbeat()
                     
-                    // Echo or push events as needed
-                    for (frame in incoming) {
-                        if (frame is Frame.Text) {
-                            val txt = frame.readText()
-                            addLog("WebSocket message received: $txt")
-                            showToast("WebSocket message: ${txt.take(30)}...")
-                            // handle text frames if you wish
-                            outgoing.send(Frame.Text("""{"type":"ECHO","data":$txt}"""))
+                    // Listen for messages
+                    try {
+                        for (frame in incoming) {
+                            when (frame) {
+                                is Frame.Text -> {
+                                    val text = frame.readText()
+                                    addLog("Received: $text")
+                                    handleMessage(text)
+                                }
+                                is Frame.Close -> {
+                                    addLog("WebSocket closed: ${frame.readReason()}")
+                                    break
+                                }
+                                else -> {}
+                            }
                         }
+                    } catch (e: Exception) {
+                        addLog("Error receiving messages: ${e.message}")
+                        e.printStackTrace()
+                    } finally {
+                        webSocketSession = null
+                        stopHeartbeat()
+                        updateConnectionStatus("Disconnected")
+                        addLog("WebSocket disconnected")
                     }
                 }
+            } catch (e: Exception) {
+                addLog("WebSocket connection failed: ${e.message}")
+                updateConnectionStatus("Disconnected")
+                showToast("Connection failed: ${e.message}")
+                e.printStackTrace()
+                
+                // Retry connection after 5 seconds
+                delay(5000)
+                connectWebSocket()
             }
-        }.start(wait = false)
-        
-        addLog("Ktor server started on http://0.0.0.0:8080")
-        showToast("Payment server started!")
+        }
     }
-
+    
+    private fun disconnectWebSocket() {
+        lifecycleScope.launch {
+            try {
+                webSocketSession?.close()
+            } catch (e: Exception) {
+                addLog("Error closing WebSocket: ${e.message}")
+            }
+        }
+    }
+    
+    private fun startHeartbeat() {
+        stopHeartbeat()
+        heartbeatJob = lifecycleScope.launch {
+            while (isActive && webSocketSession != null) {
+                delay(Constants.HEARTBEAT_INTERVAL_MS)
+                sendHeartbeat()
+            }
+        }
+    }
+    
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+    
+    private suspend fun sendHeartbeat() {
+        try {
+            val message = JSONObject().apply {
+                put("action", "HEARTBEAT")
+            }
+            webSocketSession?.send(Frame.Text(message.toString()))
+            addLog("Sent HEARTBEAT")
+        } catch (e: Exception) {
+            addLog("Error sending heartbeat: ${e.message}")
+        }
+    }
+    
+    private fun handleMessage(text: String) {
+        try {
+            val json = JSONObject(text)
+            val type = json.optString("type", "")
+            
+            when (type) {
+                "HELLO" -> {
+                    addLog("Received HELLO from server")
+                    showToast("Connected to server")
+                }
+                "PAIR_CONFIRMED" -> {
+                    val confirmedChannelId = json.optString("channelId", "")
+                    if (confirmedChannelId.isNotEmpty()) {
+                        channelId = confirmedChannelId
+                        addLog("Pairing confirmed. ChannelId: $confirmedChannelId")
+                        showToast("Paired successfully")
+                    }
+                }
+                "PAYMENT_REQUEST" -> {
+                    handlePaymentRequest(json)
+                }
+                "HEARTBEAT_ACK" -> {
+                    addLog("Received HEARTBEAT_ACK")
+                }
+                "ERROR" -> {
+                    val error = json.optString("error", "Unknown error")
+                    addLog("Error from server: $error")
+                    showToast("Error: $error")
+                }
+                else -> {
+                    addLog("Unknown message type: $type")
+                }
+            }
+        } catch (e: Exception) {
+            addLog("Error parsing message: ${e.message}")
+            e.printStackTrace()
+        }
+    }
+    
+    private fun handlePaymentRequest(json: JSONObject) {
+        try {
+            val reqChannelId = json.optString("channelId", "")
+            val serverRequestId = json.optString("serverRequestId", "")
+            val amount = json.optInt("amount", 0)
+            val timeoutMs = json.optLong("timeoutMs", 120000L)
+            
+            if (reqChannelId.isEmpty() || serverRequestId.isEmpty() || amount == 0) {
+                addLog("Invalid PAYMENT_REQUEST: missing required fields")
+                return
+            }
+            
+            // Check if payment is already in progress
+            if (currentPaymentDeferred != null) {
+                addLog("Payment already in progress, rejecting new request")
+                lifecycleScope.launch {
+                    sendPaymentResponse(
+                        PaymentRequest(reqChannelId, serverRequestId, amount, timeoutMs),
+                        "DECLINED",
+                        null,
+                        null,
+                        null
+                    )
+                }
+                return
+            }
+            
+            val paymentRequest = PaymentRequest(reqChannelId, serverRequestId, amount, timeoutMs)
+            currentPaymentRequest = paymentRequest
+            
+            addLog("Payment request received: Amount=$amount Rials, Timeout=${timeoutMs}ms")
+            showToast("Payment request: $amount Rials")
+            
+            // Create deferred for this payment
+            val deferred = CompletableDeferred<TransactionResult>()
+            currentPaymentDeferred = deferred
+            
+            // Trigger BehPardakht payment
+            lifecycleScope.launch {
+                callBehPardakhtPay(
+                    payableAmount = amount.toString(),
+                    context = this@MainActivity,
+                    onStartPay = {
+                        addLog("Starting BehPardakht payment for amount: $amount")
+                    }
+                ) {
+                    addLog("Payment processing completed")
+                }
+                
+                // Wait for payment result with timeout
+                val transactionResult = withTimeoutOrNull(timeoutMs) {
+                    deferred.await()
+                }
+                
+                val status: String
+                val authCode: String?
+                val refNum: String?
+                val traceNum: String?
+                
+                if (transactionResult != null) {
+                    if (transactionResult.isSuccessTransaction()) {
+                        status = "APPROVED"
+                        authCode = transactionResult.responseCode ?: ""
+                        refNum = transactionResult.referenceNo ?: ""
+                        traceNum = transactionResult.trace ?: ""
+                        addLog("Payment SUCCESS: Auth=$authCode, RRN=$refNum")
+                    } else {
+                        status = "DECLINED"
+                        authCode = transactionResult.responseCode ?: ""
+                        refNum = transactionResult.referenceNo ?: ""
+                        traceNum = transactionResult.trace ?: ""
+                        addLog("Payment FAILED: Code=$authCode")
+                    }
+                } else {
+                    status = "DECLINED"
+                    authCode = null
+                    refNum = null
+                    traceNum = null
+                    addLog("Payment timeout after ${timeoutMs}ms")
+                }
+                
+                sendPaymentResponse(paymentRequest, status, authCode, refNum, traceNum)
+                
+                // Clean up
+                currentPaymentDeferred = null
+                currentPaymentRequest = null
+            }
+        } catch (e: Exception) {
+            addLog("Error handling payment request: ${e.message}")
+            e.printStackTrace()
+            currentPaymentDeferred?.completeExceptionally(e)
+            currentPaymentDeferred = null
+            currentPaymentRequest = null
+        }
+    }
+    
+    private suspend fun sendPaymentResponse(
+        request: PaymentRequest,
+        status: String,
+        authCode: String?,
+        refNum: String?,
+        traceNum: String?
+    ) {
+        try {
+            val response = JSONObject().apply {
+                put("action", "PAYMENT_RESPONSE")
+                put("channelId", request.channelId)
+                put("serverRequestId", request.serverRequestId)
+                put("status", status)
+                if (authCode != null) put("authCode", authCode)
+                if (refNum != null) put("refNum", refNum)
+                if (traceNum != null) put("traceNum", traceNum)
+            }
+            
+            webSocketSession?.send(Frame.Text(response.toString()))
+            addLog("Sent PAYMENT_RESPONSE: status=$status, authCode=$authCode")
+        } catch (e: Exception) {
+            addLog("Error sending payment response: ${e.message}")
+            e.printStackTrace()
+        }
+    }
+    
     override fun onDestroy() {
-        server?.stop(500, 1000)
+        disconnectWebSocket()
+        client.close()
         super.onDestroy()
     }
     
@@ -278,7 +459,6 @@ class MainActivity : ComponentActivity() {
             if (transaction == null) {
                 addLog("Failed to parse payment result")
                 showToast("Payment result parsing failed")
-                // Complete with error if payment is pending
                 currentPaymentDeferred?.completeExceptionally(Exception("Failed to parse payment result"))
                 return
             }
@@ -286,7 +466,6 @@ class MainActivity : ComponentActivity() {
             if (transaction.status == null || transaction.responseCode == null) {
                 addLog("Invalid payment result data")
                 showToast("Invalid payment result")
-                // Complete with error if payment is pending
                 currentPaymentDeferred?.completeExceptionally(Exception("Invalid payment result data"))
                 return
             }
@@ -306,7 +485,6 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             addLog("Error handling payment result: ${e.message}")
             showToast("Error processing payment result")
-            // Complete with error if payment is pending
             currentPaymentDeferred?.completeExceptionally(e)
         }
     }

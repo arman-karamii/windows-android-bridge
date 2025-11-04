@@ -58,13 +58,10 @@ dependencies {
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
     
-    // Ktor server dependencies
-    implementation("io.ktor:ktor-server-core-jvm:2.3.12")
-    implementation("io.ktor:ktor-server-cio-jvm:2.3.12")
-    implementation("io.ktor:ktor-server-content-negotiation-jvm:2.3.12")
-    implementation("io.ktor:ktor-serialization-jackson-jvm:2.3.12")
-    implementation("io.ktor:ktor-server-websockets-jvm:2.3.12")
-    implementation("io.ktor:ktor-server-call-logging-jvm:2.3.12")
+    // Ktor client WebSocket dependencies
+    implementation("io.ktor:ktor-client-core:2.3.12")
+    implementation("io.ktor:ktor-client-okhttp:2.3.12")
+    implementation("io.ktor:ktor-client-websockets:2.3.12")
     
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
